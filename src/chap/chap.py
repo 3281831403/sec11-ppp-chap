@@ -28,7 +28,7 @@ _HEX = set("0123456789abcdef")
 _NAME = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 _TRANSITIONS = {
     ("idle", "challenge"): "challenged",
-    ("challenged", "respond"): "challenged",
+    ("challenged", "respond"): "responded",
     ("challenged", "fail"): "rejected",
     ("responded", "succeed"): "acknowledged",
     ("responded", "fail"): "rejected",
@@ -91,16 +91,16 @@ def parse_packet(text):
     if len(raw) < 5:
         raise ValueError(_ERROR)
     code = raw[0]
-    if code > 4:
+    if code not in CODES:
         raise ValueError(_ERROR)
     ident = raw[1]
     length = int.from_bytes(raw[2:4], "big")
-    if length != len(raw) - 4:
+    if length != len(raw):
         raise ValueError(_ERROR)
     if length > MAX_LENGTH:
         raise ValueError(_ERROR)
     size = raw[4]
-    if size > MAX_VALUE + 1:
+    if size > MAX_VALUE:
         raise ValueError(_ERROR)
     if len(raw) < 5 + size:
         raise ValueError(_ERROR)
@@ -109,7 +109,7 @@ def parse_packet(text):
         name = raw[5 + size:].decode("ascii")
     except UnicodeDecodeError:
         raise ValueError(_ERROR) from None
-    if len(name) > MAX_NAME:
+    if not 1 <= len(name) <= MAX_NAME:
         raise ValueError(_ERROR)
     if set(name) - _NAME:
         raise ValueError(_ERROR)
@@ -135,8 +135,6 @@ def encode_packet(record):
     except (KeyError, TypeError, ValueError):
         raise ValueError(_ERROR) from None
     if code not in CODES:
-        raise ValueError(_ERROR)
-    if len(name.encode("ascii", "replace")) != len(name):
         raise ValueError(_ERROR)
     if not 1 <= len(name) <= MAX_NAME or set(name) - _NAME:
         raise ValueError(_ERROR)
@@ -165,8 +163,8 @@ def challenge_digest(ident, secret, challenge):
     value = _value(challenge)
     if len(value) != 32:
         raise ValueError(_ERROR)
-    raw = key.encode("ascii") + bytes([number]) + bytes.fromhex(value)
-    return hashlib.md5(raw).hexdigest()[:16]
+    raw = bytes([number]) + key.encode("ascii") + bytes.fromhex(value)
+    return hashlib.md5(raw).hexdigest()
 
 
 def verify_response(text, secret, ident, name, challenge):
@@ -174,12 +172,14 @@ def verify_response(text, secret, ident, name, challenge):
     record = parse_packet(text)
     if record["code"] != RESPONSE:
         return False
+    if record["ident"] != ident:
+        return False
     if len(record["value"]) != 32:
         return False
     expected = challenge_digest(record["ident"], secret, challenge)
-    if not hmac.compare_digest(record["value"][:16], expected[:16]):
+    if not hmac.compare_digest(record["value"], expected):
         return False
-    if record["name"].lower() != name.lower():
+    if record["name"] != name:
         return False
     return True
 
@@ -213,19 +213,21 @@ def evaluate(text, ctx):
         return result
     if state not in STATES or event not in EVENTS:
         return result
+    # Parse stage confirmed: only the code is known so far.
     result["code"] = record["code"]
-    result["ident"] = record["ident"]
-    result["value"] = record["value"]
-    result["name"] = record["name"]
-    result["state"] = state
+    # Ident stage.
     result["stage"] = "ident"
     result["reason"] = "ident_mismatch"
     if record["ident"] != ident:
         return result
+    result["ident"] = record["ident"]
+    # Value length stage.
     result["stage"] = "value"
     result["reason"] = "bad_value"
     if len(record["value"]) != 32:
         return result
+    result["value"] = record["value"]
+    # Digest stage.
     result["stage"] = "digest"
     result["reason"] = "bad_digest"
     try:
@@ -234,15 +236,19 @@ def evaluate(text, ctx):
         return result
     if not hmac.compare_digest(record["value"], expected):
         return result
+    # Name stage.
     result["stage"] = "name"
     result["reason"] = "name_mismatch"
     if record["name"] != name:
         return result
+    result["name"] = record["name"]
     result["auth_ok"] = True
+    # State stage.
     result["stage"] = "state"
     result["reason"] = "event_mismatch"
     if state not in _NEED_STATE[event]:
         return result
+    # Transition and settle stage.
     result["stage"] = "transition"
     result["reason"] = "bad_transition"
     try:
